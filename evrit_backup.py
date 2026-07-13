@@ -2,8 +2,11 @@
 """
 evrit_backup.py — back up and decrypt your e-vrit (עברית) library to clean, Kindle-ready EPUB.
 
-Personal use only: decrypts books YOU purchased, for format-shifting to your own devices.
-If you like a book, buy it. Don't pirate.
+Research / educational use only. Provided AS IS, without warranty; the authors accept no
+liability for any use or misuse. Intended solely for personal interoperability — decrypting
+books YOU lawfully purchased, for format-shifting to your own devices. You alone are
+responsible for compliance with applicable law and the e-vrit Terms of Service. Not
+affiliated with e-vrit / Yedioth Books. Don't pirate; if you value a book, buy it. See README.
 
 Pipeline (no rooted phone / Frida needed — pure API):
   1. Read your auth token from a HAR capture (or --token) and the device serial from the JWT.

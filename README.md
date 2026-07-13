@@ -1,105 +1,224 @@
-# evrit-to-kindle (revived)
+<div align="center">
 
-Back up and decrypt **your own** purchased [e-vrit / עברית](https://www.e-vrit.co.il) books to
-clean, standard **EPUB** (and audiobooks to **MP3**) — no rooted phone, no Frida, no jailbreak.
+# evrit-to-kindle
 
-> Personal use only: this format-shifts books **you paid for** to devices you own.
-> If you like a book, buy it. Don't pirate.
+**Create personal, DRM-free backups of your own [e-vrit / עברית](https://www.e-vrit.co.il) library — as standard EPUB and MP3.**
 
-## What changed from the original
+No rooted phone, no Frida, no jailbreak. Pure API + offline decryption.
 
-The original project (2022) pulled the encrypted EPUBs off a **rooted Android** device and
-decrypted them in-memory with a **Frida** hook. That approach is dead: the app switched ciphers,
-added heavy obfuscation, and added root detection.
+`Python 3.8+` · `MIT License` · **Research & educational use only**
 
-This revival talks to e-vrit's API directly and decrypts **offline**. It works with a token from
-**either the iOS or the Android app** — the encryption is done server-side, so the client platform
-doesn't matter.
+</div>
 
-## How it works (reverse-engineered from app v11.9.1)
+---
 
-Each book is delivered as a normal EPUB whose chapter `xhtml` files are individually encrypted:
+> [!WARNING]
+> ### Disclaimer — Research & Educational Purposes Only
+>
+> This project is published **strictly for security research, reverse-engineering education, and
+> personal interoperability** — i.e. letting a person read books **they have lawfully purchased** on
+> a device or app of their choice.
+>
+> - It is provided **“AS IS”, without warranty of any kind.** See [LICENSE](LICENSE).
+> - The authors and contributors **accept no responsibility or liability whatsoever** for any use or
+>   misuse of this software, or for any consequences arising from it.
+> - **You alone are responsible** for ensuring your use complies with all applicable laws (including
+>   copyright and anti-circumvention statutes) and with the e-vrit Terms of Service.
+> - This project is **not affiliated with, authorized by, or endorsed by** e-vrit, Yedioth Books, or
+>   any rights holder. All trademarks belong to their respective owners.
+> - **Do not** use it to pirate, share, or redistribute copyrighted works or decrypted files. If you
+>   value a book, buy it.
+>
+> By using this software you acknowledge and accept sole responsibility for your actions.
+
+---
+
+## Contents
+
+- [Overview](#overview)
+- [Background](#background)
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Authentication](#authentication)
+- [Usage](#usage)
+- [Output](#output)
+- [Reading your books](#reading-your-books)
+- [Limitations](#limitations)
+- [Project structure](#project-structure)
+- [License & credits](#license--credits)
+
+## Overview
+
+`evrit-to-kindle` authenticates to the e-vrit API, downloads books from **your own account**, and
+decrypts them locally into clean, standard files:
+
+- 📖 **eBooks → EPUB** — chapters decrypted, embedded fonts de-obfuscated, a fully standards-compliant
+  EPUB with no residual DRM.
+- 🎧 **Audiobooks → MP3** — per-chapter, decrypted and playable anywhere.
+- 🌍 **Hebrew / RTL preserved** — right-to-left page progression and language metadata are kept intact,
+  with an optional hardening pass for minimalist readers.
+
+Everything runs locally. The only network calls are to e-vrit's own API and its Firebase backend —
+the same endpoints the official app uses.
+
+## Background
+
+The original [gkpln3/evrit-to-kindle](https://github.com/gkpln3/evrit-to-kindle) (2022) required a
+**rooted Android device** and a **Frida** hook to dump decrypted chapters from memory. That approach
+no longer works: the app changed its cipher, added code obfuscation, and introduced root detection.
+
+This revival reimplements the flow **entirely over the API with offline decryption** — no device, no
+instrumentation. Because the content is encrypted **server-side**, a token from **either the iOS or
+Android app** works identically.
+
+## How it works
+
+Reverse-engineered from the Android app **v11.9.1**. Each book arrives as a standard EPUB whose
+chapter `xhtml` files are individually encrypted:
 
 ```
-aes_key = SHA256(bookToken + deviceSerial + rosetaKey)[:32]      # 32 hex chars, used as 16 ASCII bytes → AES-128
-cipher  = AES-128-CBC / PKCS7, fixed IV
+key    = SHA256( bookToken + deviceSerial + rosetaKey )[:32]   # 32 hex chars used as 16 ASCII bytes → AES-128
+cipher = AES-128-CBC + PKCS7, fixed IV
 ```
 
-- **bookToken** — per-book, returned by `POST /api/book/GetBook` (needs your auth token).
-- **deviceSerial** — your device's `DeviceSerialNum` (read from your JWT).
-- **rosetaKey** — a **global** salt the app fetches anonymously from its Firebase (Firestore
-  collection `roseta`, key version `"1"`). The tool fetches it the same way.
+| Input          | Source                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------ |
+| `bookToken`    | Per-book, returned by `POST /api/book/GetBook` (requires your auth token).                  |
+| `deviceSerial` | Your device's `DeviceSerialNum` (present as a claim in your JWT).                           |
+| `rosetaKey`    | A **global** salt the app fetches anonymously from Firebase (Firestore `roseta`, version 1). |
 
-Embedded fonts use standard **IDPF-2008 font obfuscation** (SHA-1 of the OPF id). The tool
-de-obfuscates them and drops `META-INF/encryption.xml`, so the output is a 100% standard EPUB.
+Embedded fonts use standard **IDPF-2008 obfuscation** (SHA-1 of the OPF identifier); the tool
+de-obfuscates them and removes `META-INF/encryption.xml`, yielding a 100 % standard EPUB.
 
-Audiobooks: `POST /api/book/GetAudioBook` returns signed CloudFront MP3s per chapter, each
-whole-file AES-CBC with `key = SHA256(audioToken + reverse(productId) + contentIdPrefix + rosetaKey)[:32]`.
+**Audiobooks** use `POST /api/book/GetAudioBook`, which returns signed per-chapter MP3 URLs. Each file
+is whole-file AES-CBC encrypted with
+`key = SHA256(audioToken + reverse(productId) + contentIdPrefix + rosetaKey)[:32]`.
+
+## Requirements
+
+- Python 3.8+
+- [`pycryptodome`](https://pypi.org/project/pycryptodome/)
+- *(optional)* [Calibre](https://calibre-ebook.com/) — only for `--azw3` conversion
+
+```bash
+pip install -r requirements.txt
+```
 
 ## Authentication
 
-Three ways to authenticate, in order of convenience:
+Choose whichever is most convenient; **credential login is recommended.**
 
-1. **Credentials (recommended, no phone at all).** Log in with your e-vrit email + password;
-   the tool stores the returned **refresh token** (not your password) in `~/.evrit_backup_auth.json`
-   and silently refreshes on later runs.
-   ```bash
-   export EVRIT_PASSWORD='...'            # or omit and you'll be prompted (never passed on the CLI)
-   python3 evrit_backup.py --email you@example.com --device <YourDeviceSerialNum> --out evrit-backup
-   ```
-   Reuse **your phone's** `DeviceSerialNum` via `--device` so you don't register a new device (e-vrit
-   caps devices per account). It's the `DeviceSerialNum` claim in your JWT.
+### 1. Credentials (recommended — no phone required)
 
-   No phone serial handy? Use `--random-device` — it generates a random UUID serial, **pins it to the
-   auth cache, and reuses it forever** (so it registers exactly one device, never rotates). The device
-   serial is arbitrary: any value works as long as it's used consistently for login → download → decrypt,
-   which the tool guarantees. To rotate it, delete the auth-cache file.
-   ```bash
-   python3 evrit_backup.py --email you@example.com --random-device --out evrit-backup
-   ```
+Log in with your e-vrit email and password. The tool caches only the returned **refresh token**
+(never your password) in `~/.evrit_backup_auth.json` (mode `600`) and silently refreshes it on later
+runs.
 
-   **Don't know your serial?** Once authenticated, list every device registered to your account and
-   reuse one — no new registration, and it shows how close you are to the device cap:
-   ```bash
-   python3 evrit_backup.py --token 'Bearer eyJ...' --list-devices
-   # 3 registered device(s):
-   #   331E866D-...  |  Dvir iPhone  |  iPhone16,2  |  created 2026-05-30  |  enabled=True
-   # then reuse one:
-   python3 evrit_backup.py --email you@example.com --device 331E866D-... --out evrit-backup
-   ```
-2. **Bearer token:** `--token 'Bearer eyJ...'` (+ `--device` if it's not in the JWT).
-3. **HAR capture:** `--har evrit.har` — reads the token + serial from any captured request. Token is
-   short-lived (~1h); re-export when it expires. Credentials mode avoids this entirely.
+```bash
+export EVRIT_PASSWORD='...'          # or omit to be prompted; never passed as a CLI argument
+python3 evrit_backup.py --email you@example.com --device <YourDeviceSerialNum> --out evrit-backup
+```
+
+Reuse **your phone's** `DeviceSerialNum` (the `DeviceSerialNum` claim in your JWT) so you don't
+register a new device — e-vrit enforces a per-account device limit.
+
+**No serial handy?** Generate and pin a throwaway one:
+
+```bash
+python3 evrit_backup.py --email you@example.com --random-device --out evrit-backup
+```
+
+`--random-device` creates a random UUID serial, **pins it to the auth cache, and reuses it forever**
+(registering exactly one device, never rotating). The serial is arbitrary — any value works as long
+as it is used consistently for login → download → decrypt, which the tool guarantees. Delete the
+cache file to rotate it.
+
+**List existing devices** to reuse an already-registered serial (and check your device count):
+
+```bash
+python3 evrit_backup.py --token 'Bearer eyJ...' --list-devices
+#   331E866D-...  |  My iPhone  |  iPhone16,2  |  created 2026-05-30  |  enabled=True
+python3 evrit_backup.py --email you@example.com --device 331E866D-... --out evrit-backup
+```
+
+### 2. Bearer token
+
+```bash
+python3 evrit_backup.py --token 'Bearer eyJ...' --device <serial>   # --device optional if present in the JWT
+```
+
+### 3. HAR capture
+
+```bash
+python3 evrit_backup.py --har evrit.har --out evrit-backup
+```
+
+Reads the token and serial from any captured request. Access tokens are short-lived (~1 h);
+credential mode avoids re-exporting.
 
 ## Usage
 
 ```bash
-pip install -r requirements.txt          # pycryptodome
-
-python3 evrit_backup.py --email you@example.com --device <serial> --out evrit-backup   # all ebooks -> EPUB
-python3 evrit_backup.py --email you@example.com --device <serial> --fix-rtl            # + dir="rtl" (basic e-ink)
-python3 evrit_backup.py --email you@example.com --device <serial> --audio              # + audiobooks -> MP3
-python3 evrit_backup.py --email you@example.com --device <serial> --azw3               # + .azw3 (needs Calibre)
-python3 evrit_backup.py --email you@example.com --device <serial> --list               # just list your shelf
-python3 evrit_backup.py --email you@example.com --device <serial> --only 39816,22182   # specific books
-python3 evrit_backup.py --email you@example.com --device <serial> --relogin            # ignore cache, log in fresh
+python3 evrit_backup.py --email you@example.com --device <serial> [options]
 ```
 
-Output: `shelf.json` (full library metadata), one `<id> - <title>.epub` per book,
-`audiobooks/<id> - <title>/NNN - <chapter>.mp3`, and a `manifest.json`.
+| Option            | Description                                                              |
+| ----------------- | ------------------------------------------------------------------------ |
+| *(default)*       | Download and decrypt all eBooks to EPUB.                                  |
+| `--audio`         | Also back up audiobooks (decrypted MP3s per chapter).                     |
+| `--fix-rtl`       | Inject `dir="rtl"` into chapters for minimalist e-ink readers.            |
+| `--azw3`          | Also convert each EPUB to AZW3 (requires Calibre's `ebook-convert`).      |
+| `--only 1,2,3`    | Restrict to specific product IDs.                                        |
+| `--list`          | List your shelf without downloading.                                     |
+| `--list-devices`  | List registered devices (with serials) and exit.                         |
+| `--random-device` | Generate and pin a random device serial when none is known.              |
+| `--relogin`       | Ignore cached tokens and authenticate fresh.                             |
+| `--out DIR`       | Output directory (default: `evrit-backup`).                              |
 
-**Kindle:** modern Kindle accepts EPUB directly (Send to Kindle / email). RTL Hebrew is preserved
-(`page-progression-direction="rtl"`, `dc:language=he-IL`). Use `--fix-rtl` for readers that ignore
-the spine/CSS direction. `--azw3` if you prefer AZW3.
+## Output
 
-## Notes / limits
+```
+evrit-backup/
+├── shelf.json                       # full library metadata
+├── <id> - <title>.epub              # one clean EPUB per book
+├── audiobooks/
+│   └── <id> - <title>/
+│       └── NNN - <chapter>.mp3       # with --audio
+└── manifest.json                    # per-book result summary
+```
 
-- Login (`POST /api/user/LoginUser`) sends the password in plaintext over TLS — same as the app. The
-  tool reads it from `EVRIT_PASSWORD` or a hidden prompt, never from argv, and only caches the returned
-  tokens (0600). Access tokens are ~1h; the cached refresh token renews them automatically.
-- PDFs (`IsPdfFile`) use a different password scheme and aren't handled yet.
-- `legacy/` keeps the original Frida `loader.py` + `hook.js` for reference.
+## Reading your books
 
-## Credits
+The output is standard EPUB, so it works nearly everywhere. Notes for Hebrew (RTL):
 
-Revival of [gkpln3/evrit-to-kindle](https://github.com/gkpln3/evrit-to-kindle). Original MIT license retained.
+- **Amazon Kindle** — modern Kindle accepts EPUB directly (Send to Kindle / email). RTL and
+  `dc:language=he-IL` are preserved; add `--fix-rtl` for readers that ignore spine/CSS direction, or
+  use `--azw3` if you prefer AZW3.
+- **KOReader devices (recommended for Hebrew)** — Kobo, Onyx Boox, PocketBook, etc. running
+  [KOReader](https://koreader.rocks/) provide the best Hebrew RTL/BiDi rendering, and read these EPUBs
+  (including embedded fonts) with zero extra setup.
+- **Xteink X3 / X4 (CrossPoint firmware)** — the open-source
+  [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) supports RTL and Hebrew
+  UI (v1.4+). Hebrew glyphs are not built in on these ESP32 devices; add a Hebrew `.cpfont` via the
+  font builder and copy your `--fix-rtl` EPUBs to the SD card.
+
+## Limitations
+
+- **PDFs** (`IsPdfFile`) use a different password scheme and are not yet handled.
+- Access tokens live ~1 h; the cached refresh token renews them automatically.
+- e-vrit login sends the password in plaintext over TLS (as the official app does). The tool reads it
+  only from `EVRIT_PASSWORD` or a hidden prompt, never from `argv`, and caches only tokens (`600`).
+
+## Project structure
+
+```
+evrit_backup.py        # the tool (single file, stdlib + pycryptodome)
+requirements.txt
+legacy/                # original Frida loader.py + hook.js, kept for reference
+LICENSE
+```
+
+## License & credits
+
+Released under the [MIT License](LICENSE). A revival of
+[gkpln3/evrit-to-kindle](https://github.com/gkpln3/evrit-to-kindle); original license retained.
