@@ -57,6 +57,16 @@ Three ways to authenticate, in order of convenience:
    ```bash
    python3 evrit_backup.py --email you@example.com --random-device --out evrit-backup
    ```
+
+   **Don't know your serial?** Once authenticated, list every device registered to your account and
+   reuse one — no new registration, and it shows how close you are to the device cap:
+   ```bash
+   python3 evrit_backup.py --token 'Bearer eyJ...' --list-devices
+   # 3 registered device(s):
+   #   331E866D-...  |  Dvir iPhone  |  iPhone16,2  |  created 2026-05-30  |  enabled=True
+   # then reuse one:
+   python3 evrit_backup.py --email you@example.com --device 331E866D-... --out evrit-backup
+   ```
 2. **Bearer token:** `--token 'Bearer eyJ...'` (+ `--device` if it's not in the JWT).
 3. **HAR capture:** `--har evrit.har` — reads the token + serial from any captured request. Token is
    short-lived (~1h); re-export when it expires. Credentials mode avoids this entirely.

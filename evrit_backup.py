@@ -172,6 +172,13 @@ def resolve_auth(args):
     sys.exit("No auth. Use --email (credential login), or --token 'Bearer eyJ...', or --har <file>.")
 
 
+def get_customer_devices(token, device):
+    """List the account's registered devices. Each carries SerialNum you can reuse via --device."""
+    resp = api("device/GetCustomerDevices", {"Login": {"DeviceSerialNum": device}}, token)
+    rd = resp.get("ResponseData")
+    return (rd if isinstance(rd, list) else None), resp
+
+
 # ---------- EPUB decryption ----------
 
 def _opf_unique_id(zin):
@@ -343,11 +350,26 @@ def main():
     ap.add_argument("--audio", action="store_true", help="also back up audiobooks (decrypted MP3s per chapter)")
     ap.add_argument("--fix-rtl", action="store_true", help="inject dir='rtl' into chapters for basic e-ink readers")
     ap.add_argument("--list", action="store_true", help="just list the shelf; don't download")
+    ap.add_argument("--list-devices", action="store_true",
+                    help="list your account's registered devices (with serials to reuse via --device) and exit")
     args = ap.parse_args()
 
     token, device = resolve_auth(args)
     if not device:
         sys.exit("No device serial resolved. Pass --device <DeviceSerialNum>.")
+
+    if args.list_devices:
+        devices, resp = get_customer_devices(token, device)
+        if devices is None:
+            sys.exit("Couldn't list devices: " + str(resp)[:200])
+        print(f"{len(devices)} registered device(s) on this account:\n")
+        for d in devices:
+            print(f"  {d.get('SerialNum')}  |  {d.get('DeviceNickName') or '-'}  |  "
+                  f"{d.get('DeviceModel') or '-'}  |  created {str(d.get('DateCreated'))[:10]}  |  "
+                  f"enabled={d.get('IsEnabled')}")
+        print("\nReuse any serial above with --device <SerialNum> — no new device is registered.")
+        return
+
     os.makedirs(args.out, exist_ok=True)
     print(f"device: {device}")
 
