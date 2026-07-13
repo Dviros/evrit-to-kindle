@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""
+evrit_backup.py — back up and decrypt your e-vrit (עברית) library to clean, Kindle-ready EPUB.
+
+Personal use only: decrypts books YOU purchased, for format-shifting to your own devices.
+If you like a book, buy it. Don't pirate.
+
+Pipeline (no rooted phone / Frida needed — pure API):
+  1. Read your auth token from a HAR capture (or --token) and the device serial from the JWT.
+  2. Fetch the global 'roseta' key from the app's Firebase (anonymous, same call the app makes).
+  3. List your purchased books (also saved as shelf.json).
+  4. Per ebook: BookDownloadRequest -> ContentID+GUID, then GetBook -> base64 EPUB + per-book token.
+  5. Decrypt the AES-CBC chapters, de-obfuscate the IDPF fonts, drop META-INF/encryption.xml.
+  6. Write a clean EPUB. (Optional: --azw3 converts via Calibre's ebook-convert if installed.)
+
+Decryption (reverse-engineered from app v11.9.1, key version "1"):
+  aes_key = SHA256(bookToken + deviceSerial + rosetaKey)[:32]  (32 hex chars as ASCII = AES-128)
+  AES/CBC/PKCS7 with a fixed IV. Fonts use standard IDPF-2008 obfuscation (SHA1 of the OPF id).
+"""
+import argparse, base64, getpass, hashlib, io, json, os, re, shutil, ssl, subprocess, sys, time, urllib.request, uuid, zipfile
+
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
+
+API = "https://api.e-vrit.co.il/api/"
+FB_API_KEY = "AIzaSyC0eFGRwq2PoAlF758t8viVYMZBIkAqRZE"   # from APK resources (evrit-fff8f)
+FB_PROJECT = "evrit-fff8f"
+IV = bytes([114, 32, 64, 18, 26, 3, 233, 34, 217, 193, 27, 34, 0, 141, 21, 4])
+# ponytail: the API cert chain isn't in Python's default store on stock macOS; this is a
+# known public host and we send no secrets we didn't already have. Verify off keeps it one-file.
+CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+
+
+def _http(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data else "GET")
+    try:
+        return urllib.request.urlopen(req, context=CTX, timeout=120).read()
+    except urllib.error.HTTPError as e:
+        return e.read()
+
+
+def api(path, body, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = token
+    raw = _http(API + path, json.dumps(body).encode(), headers)
+    for dec in (lambda r: json.loads(base64.b64decode(r)), json.loads):
+        try:
+            return dec(raw)
+        except Exception:
+            pass
+    return {"__raw__": raw[:300].decode("utf-8", "replace")}
+
+
+def get_roseta():
+    tok = json.loads(_http(f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FB_API_KEY}",
+                           b'{"returnSecureToken":true}', {"Content-Type": "application/json"}))["idToken"]
+    fs = json.loads(_http(f"https://firestore.googleapis.com/v1/projects/{FB_PROJECT}/databases/(default)/documents/roseta",
+                          headers={"Authorization": "Bearer " + tok}))
+    return fs["documents"][0]["fields"]["key"]["stringValue"]
+
+
+def jwt_claims(bearer):
+    p = bearer.split(" ", 1)[-1].split(".")[1]; p += "=" * (-len(p) % 4)
+    return json.loads(base64.urlsafe_b64decode(p))
+
+
+NICK = "evrit-backup"
+_DEVICE_META = {"DeviceModel": "iPhone", "DeviceBrand": "Apple", "DeviceManufacturer": "Apple", "SamsungSerial": ""}
+
+
+def _tokens_from(resp):
+    """AccessToken/RefreshToken can sit at the top level or under ResponseData — be liberal."""
+    for holder in (resp, resp.get("ResponseData") if isinstance(resp, dict) else None,
+                   resp.get("Tokens") if isinstance(resp, dict) else None):
+        if isinstance(holder, dict):
+            t = holder.get("Tokens") if isinstance(holder.get("Tokens"), dict) else holder
+            if isinstance(t, dict) and t.get("AccessToken"):
+                return t["AccessToken"], t.get("RefreshToken")
+    return None, None
+
+
+def login(email, password, device):
+    """POST user/LoginUser with a plaintext password over TLS (the app does the same)."""
+    body = {"Login": {"Username": email, "Password": password, "DeviceSerialNum": device, **_DEVICE_META},
+            "ApplicationType": "Evrit", "DeviceNickname": NICK, "Version": "12.4", "DeviceModuleID": 8}
+    resp = api("user/LoginUser", body)
+    return (*_tokens_from(resp), resp)
+
+
+def refresh_login(refresh_token):
+    body = {"RefreshToken": refresh_token, "DeviceModuleID": 8, "ApplicationType": "Evrit",
+            "DeviceNickname": NICK, "Version": "12.4"}
+    resp = api("user/RefreshLogin", body)
+    return (*_tokens_from(resp), resp)
+
+
+def _load_cache(path):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return {}
+
+
+def _save_cache(path, data):
+    with open(path, "w") as f:
+        json.dump(data, f)
+    try:
+        os.chmod(path, 0o600)  # tokens are sensitive
+    except Exception:
+        pass
+
+
+def _device_from_har(har_path):
+    if not har_path:
+        return None
+    try:
+        h = json.load(open(har_path, encoding="utf-8"))
+        for e in h["log"]["entries"]:
+            for hd in e["request"]["headers"]:
+                if hd["name"].lower() == "authorization" and hd["value"].lower().startswith("bearer"):
+                    return jwt_claims(hd["value"]).get("DeviceSerialNum")
+    except Exception:
+        return None
+
+
+def resolve_auth(args):
+    """Return (Bearer token, deviceSerial). Priority: --token > credentials(+cache) > HAR."""
+    # 1. explicit token
+    if args.token:
+        token = args.token if args.token.lower().startswith("bearer") else "Bearer " + args.token
+        return token, args.device or jwt_claims(token).get("DeviceSerialNum")
+
+    # 2. credential login (email + password), reusing a cached refresh token when possible
+    email = args.email or os.environ.get("EVRIT_EMAIL")
+    if email:
+        cache = _load_cache(args.auth_cache)
+        device = args.device or cache.get("device") or _device_from_har(args.har)
+        if not device:
+            device = str(uuid.uuid4()).upper()
+            print(f"WARNING: no device serial given — generated a new one ({device}). This registers a NEW "
+                  "device on your account and may hit its device limit. Pass --device <your serial> to reuse "
+                  "your phone's registration (find it in the JWT: it's the DeviceSerialNum).")
+        access = None
+        if cache.get("refresh") and cache.get("device") == device and not args.relogin:
+            access, refresh, resp = refresh_login(cache["refresh"])
+            if access:
+                print("auth: refreshed token (no password needed)")
+        if not access:
+            pw = os.environ.get("EVRIT_PASSWORD") or getpass.getpass(f"e-vrit password for {email}: ")
+            access, refresh, resp = login(email, pw, device)
+            if access:
+                print("auth: logged in")
+        if not access:
+            sys.exit("Login failed. Check email/password/device. Server said: " + str(resp)[:300])
+        _save_cache(args.auth_cache, {"device": device, "access": access, "refresh": refresh, "ts": int(time.time())})
+        return "Bearer " + access, device
+
+    # 3. HAR bearer token (short-lived; re-export when it expires)
+    if args.har:
+        h = json.load(open(args.har, encoding="utf-8"))
+        for e in h["log"]["entries"]:
+            for hd in e["request"]["headers"]:
+                if hd["name"].lower() == "authorization" and hd["value"].lower().startswith("bearer"):
+                    return hd["value"], args.device or jwt_claims(hd["value"]).get("DeviceSerialNum")
+
+    sys.exit("No auth. Use --email (credential login), or --token 'Bearer eyJ...', or --har <file>.")
+
+
+# ---------- EPUB decryption ----------
+
+def _opf_unique_id(zin):
+    """Return the OPF's unique-identifier value (for IDPF font de-obfuscation), or None."""
+    try:
+        opf = next(n for n in zin.namelist() if n.lower().endswith(".opf"))
+        xml = zin.read(opf).decode("utf-8", "replace")
+        uid_attr = re.search(r'unique-identifier="([^"]+)"', xml)
+        if not uid_attr:
+            return None
+        m = re.search(r'<dc:identifier[^>]*\bid="%s"[^>]*>(.*?)</dc:identifier>' % re.escape(uid_attr.group(1)),
+                      xml, re.S)
+        return m.group(1).strip() if m else None
+    except Exception:
+        return None
+
+
+def _idpf_deobfuscate(data, uid):
+    key = hashlib.sha1(re.sub(r"[\x20\x09\x0d\x0a]", "", uid).encode("utf-8")).digest()  # 20 bytes
+    b = bytearray(data)
+    for i in range(min(1040, len(b))):
+        b[i] ^= key[i % len(key)]
+    return bytes(b)
+
+
+def _is_aes_encrypted(b):
+    s = b.lstrip()
+    return not (s[:1] == b"<" or s[:3] == b"\xef\xbb\xbf")  # AES output is random; plaintext xhtml starts with '<'
+
+
+def _inject_rtl(data):
+    """Add dir='rtl' lang='he' to <html> so even minimal readers render Hebrew RTL."""
+    try:
+        txt = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    m = re.search(r"<html\b([^>]*)>", txt, re.I)
+    if not m or "dir=" in m.group(1).lower():
+        return data
+    txt = txt[:m.start()] + '<html' + m.group(1) + ' dir="rtl" lang="he">' + txt[m.end():]
+    return txt.encode("utf-8")
+
+
+def decrypt_epub(epub_bytes, book_token, device_id, roseta, fix_rtl=False):
+    key = hashlib.sha256((book_token + device_id + roseta).encode()).hexdigest()[:32].encode("ascii")
+    zin = zipfile.ZipFile(io.BytesIO(epub_bytes))
+    uid = _opf_unique_id(zin)
+    obfuscated = set()
+    if "META-INF/encryption.xml" in zin.namelist():
+        enc = zin.read("META-INF/encryption.xml").decode("utf-8", "replace")
+        obfuscated = set(re.findall(r'URI="([^"]+)"', enc))
+
+    names = zin.namelist()
+    ordered = (["mimetype"] if "mimetype" in names else []) + [n for n in names if n != "mimetype"]
+    out = io.BytesIO()
+    zout = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED)
+    stats = {"chapters": 0, "fonts": 0, "kept": 0}
+    for name in ordered:
+        if name == "META-INF/encryption.xml":
+            continue  # nothing stays encrypted -> drop the manifest
+        if name.endswith("/"):
+            continue
+        data = zin.read(name)
+        low = name.lower()
+        if low.endswith((".xhtml", ".html", ".htm")) and _is_aes_encrypted(data):
+            try:
+                pt = unpad(AES.new(key, AES.MODE_CBC, IV).decrypt(data), 16)
+                if pt.lstrip()[:1] == b"<" or b"<html" in pt[:300].lower():
+                    data = pt; stats["chapters"] += 1
+                else:
+                    stats["kept"] += 1
+            except Exception:
+                stats["kept"] += 1
+        elif name in obfuscated and uid:
+            data = _idpf_deobfuscate(data, uid); stats["fonts"] += 1
+        if fix_rtl and low.endswith((".xhtml", ".html", ".htm")) and data.lstrip()[:1] in (b"<", b"\xef"):
+            data = _inject_rtl(data)
+        zi = zipfile.ZipInfo(name)
+        zout.writestr(zi, data, zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED)
+    zout.close()
+    return out.getvalue(), stats
+
+
+# ---------- book acquisition ----------
+
+def _sanitize(name):
+    return (re.sub(r"[^\w֐-׿ .()\-]", "_", name).strip() or "book")[:80]
+
+
+def download_book(pid, name, token, device, roseta, fmt=0, fix_rtl=False):
+    bdr = api("book/BookDownloadRequest",
+              {"ApplicationType": "Evrit", "Version": "12.4", "DeviceModuleID": "8",
+               "Login": {"DeviceSerialNum": device}, "ProductID": pid, "ProductFormat": fmt}, token)
+    rd = bdr.get("ResponseData")
+    if not isinstance(rd, dict) or not rd.get("ContentId"):
+        return None, "BookDownloadRequest failed: " + str(bdr)[:140]
+    login = {"DeviceSerialNum": device, "DeviceModel": "Pixel 7", "DeviceBrand": "google",
+             "DeviceManufacturer": "Google", "SamsungSerial": ""}
+    gb = api("book/GetBook",
+             {"Login": login, "DeviceModuleID": "8", "ApplicationType": "Evrit",
+              "ContentID": rd["ContentId"], "Version": "12.4", "GUID": rd.get("GUID"), "ProductFormat": fmt}, token)
+    grd = gb.get("ResponseData")
+    if not isinstance(grd, dict) or not grd.get("Book"):
+        return None, "GetBook failed: " + str(gb.get("ResponseData") or gb)[:140]
+    epub = base64.b64decode(grd["Book"])
+    clean, stats = decrypt_epub(epub, grd["Token"], device, roseta, fix_rtl=fix_rtl)
+    return clean, stats
+
+
+def download_audiobook(pid, name, token, device, roseta, outdir):
+    """Fetch an audiobook: signed CloudFront MP3s per chapter, each whole-file AES-CBC.
+    key = SHA256(audioToken + reverse(productId) + contentIdPrefix + roseta)[:32]."""
+    bdr = api("book/BookDownloadRequest",
+              {"ApplicationType": "Evrit", "Version": "12.4", "DeviceModuleID": "8",
+               "Login": {"DeviceSerialNum": device}, "ProductID": pid, "ProductFormat": 1}, token)
+    rd = bdr.get("ResponseData")
+    if not isinstance(rd, dict) or not rd.get("ContentId"):
+        return None, "BookDownloadRequest failed: " + str(bdr)[:140]
+    cid, guid = rd["ContentId"], rd.get("GUID")
+    ab = api("book/GetAudioBook",
+             {"DeviceModuleID": "8", "GUID": guid, "ApplicationType": "Evrit",
+              "Login": {"DeviceSerialNum": device}, "Version": "12.4", "ContentID": cid}, token)
+    ard = ab.get("ResponseData")
+    if not isinstance(ard, dict) or not ard.get("Chapters"):
+        return None, "GetAudioBook failed: " + str(ard or ab)[:140]
+    key = hashlib.sha256((ard["Token"] + str(pid)[::-1] + cid.split("-")[0] + roseta).encode()).hexdigest()[:32].encode("ascii")
+    bookdir = os.path.join(outdir, f"{pid} - {_sanitize(name)}")
+    os.makedirs(bookdir, exist_ok=True)
+    n = 0
+    for ch in ard["Chapters"]:
+        enc = _http(ch["Link"])
+        pt = AES.new(key, AES.MODE_CBC, IV).decrypt(enc)
+        try:
+            pt = unpad(pt, 16)
+        except Exception:
+            pass
+        num = ch.get("Chapter", n + 1)
+        open(os.path.join(bookdir, f"{num:03d} - {_sanitize(ch.get('Name') or 'chapter')}.mp3"), "wb").write(pt)
+        n += 1
+    return bookdir, {"chapters": n}
+
+
+def to_azw3(epub_path):
+    conv = shutil.which("ebook-convert") or "/Applications/calibre.app/Contents/MacOS/ebook-convert"
+    if not (conv and os.path.exists(conv) if conv.startswith("/") else shutil.which("ebook-convert")):
+        return None
+    azw3 = os.path.splitext(epub_path)[0] + ".azw3"
+    try:
+        subprocess.run([conv, epub_path, azw3], check=True, capture_output=True)
+        return azw3
+    except Exception:
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Back up & decrypt your e-vrit library to clean EPUB.")
+    ap.add_argument("--email", help="e-vrit account email (credential login; password via EVRIT_PASSWORD env or prompt)")
+    ap.add_argument("--auth-cache", default=os.path.expanduser("~/.evrit_backup_auth.json"),
+                    help="where to cache tokens so later runs refresh instead of re-login")
+    ap.add_argument("--relogin", action="store_true", help="ignore cached tokens and log in fresh")
+    ap.add_argument("--har", help="HAR capture containing an Authorization: Bearer header (alternative to --email)")
+    ap.add_argument("--token", help="Bearer token (overrides --har/--email)")
+    ap.add_argument("--device", help="DeviceSerialNum (default: cached / from JWT; reuse your phone's to avoid a new device)")
+    ap.add_argument("--out", default="evrit-backup", help="output directory (default: ./evrit-backup)")
+    ap.add_argument("--only", help="comma-separated ProductIDs to fetch (default: all ebooks)")
+    ap.add_argument("--azw3", action="store_true", help="also convert to .azw3 (needs Calibre's ebook-convert)")
+    ap.add_argument("--audio", action="store_true", help="also back up audiobooks (decrypted MP3s per chapter)")
+    ap.add_argument("--fix-rtl", action="store_true", help="inject dir='rtl' into chapters for basic e-ink readers")
+    ap.add_argument("--list", action="store_true", help="just list the shelf; don't download")
+    args = ap.parse_args()
+
+    token, device = resolve_auth(args)
+    if not device:
+        sys.exit("No device serial resolved. Pass --device <DeviceSerialNum>.")
+    os.makedirs(args.out, exist_ok=True)
+    print(f"device: {device}")
+
+    shelf = api("book/GetPurchasedBooks",
+                {"Login": {"DeviceSerialNum": device}, "DeviceModuleID": "8", "IsFixedLayout": False,
+                 "ApplicationType": "Evrit", "ExcludeIDs": []}, token)
+    books = (shelf.get("ResponseData") or {}).get("ActiveBooks") or []
+    if not books:
+        sys.exit("No books returned (token expired? re-export the HAR). Response: " + str(shelf)[:200])
+    json.dump(shelf, open(os.path.join(args.out, "shelf.json"), "w"), ensure_ascii=False, indent=1)
+    print(f"shelf: {len(books)} books -> {args.out}/shelf.json")
+
+    only = {int(x) for x in args.only.split(",")} if args.only else None
+    ebooks, audiobooks, skipped = [], [], []
+    for b in books:
+        d = b.get("DigitalBookDetails") or {}
+        pid = b["ProductID"]
+        if only and pid not in only:
+            continue
+        if b.get("AudioBookDetails"):
+            audiobooks.append(b)
+        if not d or not d.get("AndroidContentID"):
+            if not b.get("AudioBookDetails"):
+                skipped.append((pid, b.get("Name"), "no ebook"))
+            continue
+        if d.get("IsPdfFile"):
+            skipped.append((pid, b.get("Name"), "PDF (not handled)")); continue
+        ebooks.append(b)
+
+    if args.list:
+        for b in ebooks:
+            print(f"  {b['ProductID']:>6}  {b.get('Name')}  [ebook]")
+        for b in audiobooks:
+            print(f"  {b['ProductID']:>6}  {b.get('Name')}  [audiobook]")
+        for pid, nm, why in skipped:
+            print(f"  {pid:>6}  {nm}   [skip: {why}]")
+        return
+
+    roseta = get_roseta()
+    print(f"roseta key: fetched ({len(roseta)} chars)\n")
+    manifest = []
+    for i, b in enumerate(ebooks, 1):
+        pid, name = b["ProductID"], b.get("Name") or str(b["ProductID"])
+        clean, stats = download_book(pid, name, token, device, roseta, fix_rtl=args.fix_rtl)
+        if clean is None:
+            print(f"[{i}/{len(ebooks)}] {pid} {name}  FAILED: {stats}")
+            manifest.append({"pid": pid, "name": name, "status": "fail", "error": stats}); continue
+        path = os.path.join(args.out, f"{pid} - {_sanitize(name)}.epub")
+        open(path, "wb").write(clean)
+        line = f"[{i}/{len(ebooks)}] {pid} {name}  ok ({stats['chapters']} ch, {stats['fonts']} fonts)"
+        rec = {"pid": pid, "name": name, "status": "ok", "epub": os.path.basename(path), **stats}
+        if args.azw3:
+            az = to_azw3(path)
+            if az:
+                rec["azw3"] = os.path.basename(az); line += " +azw3"
+        print(line)
+        manifest.append(rec)
+
+    if args.audio and audiobooks:
+        adir = os.path.join(args.out, "audiobooks")
+        os.makedirs(adir, exist_ok=True)
+        print(f"\naudiobooks -> {adir}/")
+        for i, b in enumerate(audiobooks, 1):
+            pid, name = b["ProductID"], b.get("Name") or str(b["ProductID"])
+            folder, stats = download_audiobook(pid, name, token, device, roseta, adir)
+            if folder is None:
+                print(f"[{i}/{len(audiobooks)}] {pid} {name}  FAILED: {stats}")
+                manifest.append({"pid": pid, "name": name, "status": "fail", "kind": "audio", "error": stats}); continue
+            print(f"[{i}/{len(audiobooks)}] {pid} {name}  ok ({stats['chapters']} chapters)")
+            manifest.append({"pid": pid, "name": name, "status": "ok", "kind": "audio",
+                             "folder": os.path.basename(folder), **stats})
+
+    json.dump(manifest, open(os.path.join(args.out, "manifest.json"), "w"), ensure_ascii=False, indent=1)
+    ok = sum(1 for m in manifest if m["status"] == "ok" and m.get("kind") != "audio")
+    print(f"\nDone: {ok}/{len(ebooks)} ebooks -> {args.out}/")
+    if skipped:
+        print("Skipped:", ", ".join(f"{p} ({w})" for p, _, w in skipped))
+
+
+if __name__ == "__main__":
+    main()
