@@ -48,8 +48,15 @@ Three ways to authenticate, in order of convenience:
    python3 evrit_backup.py --email you@example.com --device <YourDeviceSerialNum> --out evrit-backup
    ```
    Reuse **your phone's** `DeviceSerialNum` via `--device` so you don't register a new device (e-vrit
-   caps devices per account). It's the `DeviceSerialNum` claim in your JWT. Omit `--device` only if you
-   accept a new device registration (the tool will generate one and warn).
+   caps devices per account). It's the `DeviceSerialNum` claim in your JWT.
+
+   No phone serial handy? Use `--random-device` — it generates a random UUID serial, **pins it to the
+   auth cache, and reuses it forever** (so it registers exactly one device, never rotates). The device
+   serial is arbitrary: any value works as long as it's used consistently for login → download → decrypt,
+   which the tool guarantees. To rotate it, delete the auth-cache file.
+   ```bash
+   python3 evrit_backup.py --email you@example.com --random-device --out evrit-backup
+   ```
 2. **Bearer token:** `--token 'Bearer eyJ...'` (+ `--device` if it's not in the JWT).
 3. **HAR capture:** `--har evrit.har` — reads the token + serial from any captured request. Token is
    short-lived (~1h); re-export when it expires. Credentials mode avoids this entirely.

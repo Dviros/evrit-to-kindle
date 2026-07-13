@@ -135,12 +135,17 @@ def resolve_auth(args):
     email = args.email or os.environ.get("EVRIT_EMAIL")
     if email:
         cache = _load_cache(args.auth_cache)
+        # Priority: explicit --device > pinned serial from cache > HAR JWT. A cached serial always wins,
+        # so --random-device never rotates once one is pinned (rotating serials burns device slots).
         device = args.device or cache.get("device") or _device_from_har(args.har)
-        if not device:
+        if not device and args.random_device:
             device = str(uuid.uuid4()).upper()
-            print(f"WARNING: no device serial given — generated a new one ({device}). This registers a NEW "
-                  "device on your account and may hit its device limit. Pass --device <your serial> to reuse "
-                  "your phone's registration (find it in the JWT: it's the DeviceSerialNum).")
+            print(f"generated random device serial {device} — registers ONE new device on your account "
+                  f"(uses a device slot). Pinned to {args.auth_cache} and reused on every later run.")
+        if not device:
+            sys.exit("No device serial. Either --device <your phone's DeviceSerialNum> (reuses your existing "
+                     "registration, no new device), or --random-device (generate + pin a throwaway one, "
+                     "registers one new device). To rotate a pinned serial, delete the auth-cache file.")
         access = None
         if cache.get("refresh") and cache.get("device") == device and not args.relogin:
             access, refresh, resp = refresh_login(cache["refresh"])
@@ -330,6 +335,8 @@ def main():
     ap.add_argument("--har", help="HAR capture containing an Authorization: Bearer header (alternative to --email)")
     ap.add_argument("--token", help="Bearer token (overrides --har/--email)")
     ap.add_argument("--device", help="DeviceSerialNum (default: cached / from JWT; reuse your phone's to avoid a new device)")
+    ap.add_argument("--random-device", action="store_true",
+                    help="generate + pin a random UUID serial when none is known (registers ONE new device, then reused)")
     ap.add_argument("--out", default="evrit-backup", help="output directory (default: ./evrit-backup)")
     ap.add_argument("--only", help="comma-separated ProductIDs to fetch (default: all ebooks)")
     ap.add_argument("--azw3", action="store_true", help="also convert to .azw3 (needs Calibre's ebook-convert)")
