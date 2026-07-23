@@ -73,13 +73,17 @@ _DEVICE_META = {"DeviceModel": "iPhone", "DeviceBrand": "Apple", "DeviceManufact
 
 
 def _tokens_from(resp):
-    """AccessToken/RefreshToken can sit at the top level or under ResponseData — be liberal."""
+    """AccessToken/RefreshToken can sit at the top level or under ResponseData — be liberal.
+    e-vrit returns them already prefixed with 'Bearer '; strip it so callers hold raw JWTs
+    (resolve_auth re-adds a single 'Bearer ' for the header; RefreshLogin wants the raw token)."""
+    def _bare(tok):
+        return tok.split(" ", 1)[1] if isinstance(tok, str) and tok.lower().startswith("bearer ") else tok
     for holder in (resp, resp.get("ResponseData") if isinstance(resp, dict) else None,
                    resp.get("Tokens") if isinstance(resp, dict) else None):
         if isinstance(holder, dict):
             t = holder.get("Tokens") if isinstance(holder.get("Tokens"), dict) else holder
             if isinstance(t, dict) and t.get("AccessToken"):
-                return t["AccessToken"], t.get("RefreshToken")
+                return _bare(t["AccessToken"]), _bare(t.get("RefreshToken"))
     return None, None
 
 
