@@ -95,10 +95,17 @@ def login(email, password, device):
     return (*_tokens_from(resp), resp)
 
 
-def refresh_login(refresh_token):
+def refresh_login(refresh_token, access_token=None):
+    """POST user/RefreshLogin. The app attaches the access token to every request via a global
+    interceptor, so we send it as the Authorization header too (see issue #3). Unverified — the
+    definitive shape needs a HAR of the app refreshing; harmless if wrong (caller falls back to login)."""
     body = {"RefreshToken": refresh_token, "DeviceModuleID": 8, "ApplicationType": "Evrit",
             "DeviceNickname": NICK, "Version": "12.4"}
-    resp = api("user/RefreshLogin", body)
+    auth = None
+    if access_token:
+        bare = access_token.split(" ", 1)[1] if access_token.lower().startswith("bearer ") else access_token
+        auth = "Bearer " + bare
+    resp = api("user/RefreshLogin", body, auth)
     return (*_tokens_from(resp), resp)
 
 
@@ -155,7 +162,7 @@ def resolve_auth(args):
                      "registers one new device). To rotate a pinned serial, delete the auth-cache file.")
         access = None
         if cache.get("refresh") and cache.get("device") == device and not args.relogin:
-            access, refresh, resp = refresh_login(cache["refresh"])
+            access, refresh, resp = refresh_login(cache["refresh"], cache.get("access"))
             if access:
                 print("auth: refreshed token (no password needed)")
         if not access:
