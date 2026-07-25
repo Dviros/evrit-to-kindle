@@ -95,10 +95,24 @@ def login(email, password, device):
     return (*_tokens_from(resp), resp)
 
 
-def refresh_login(refresh_token):
-    body = {"RefreshToken": refresh_token, "DeviceModuleID": 8, "ApplicationType": "Evrit",
+def _bearer(tok):
+    """Ensure exactly one 'Bearer ' prefix (idempotent; None/empty pass through)."""
+    if not isinstance(tok, str) or not tok:
+        return tok
+    return tok if tok.lower().startswith("bearer ") else "Bearer " + tok
+
+
+def refresh_login(refresh_token, access_token=None):
+    """Reproduce the app's refresh request exactly (confirmed against v12.0.0 decompilation).
+
+    The app's RetryInterceptor attaches `Authorization: <accessToken>` to *every* request —
+    RefreshLogin included — which our client was omitting (issue #3). It also sends both tokens
+    verbatim as the server returns them, i.e. already 'Bearer '-prefixed (issue #1); PR #2 stores
+    them bare, so we re-add the prefix to match: prefixed refresh token in the body, prefixed access
+    token in the Authorization header."""
+    body = {"RefreshToken": _bearer(refresh_token), "DeviceModuleID": 8, "ApplicationType": "Evrit",
             "DeviceNickname": NICK, "Version": "12.4"}
-    resp = api("user/RefreshLogin", body)
+    resp = api("user/RefreshLogin", body, _bearer(access_token))
     return (*_tokens_from(resp), resp)
 
 
@@ -155,7 +169,7 @@ def resolve_auth(args):
                      "registers one new device). To rotate a pinned serial, delete the auth-cache file.")
         access = None
         if cache.get("refresh") and cache.get("device") == device and not args.relogin:
-            access, refresh, resp = refresh_login(cache["refresh"])
+            access, refresh, resp = refresh_login(cache["refresh"], cache.get("access"))
             if access:
                 print("auth: refreshed token (no password needed)")
         if not access:
