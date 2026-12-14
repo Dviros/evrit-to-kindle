@@ -6,7 +6,7 @@
 
 No rooted phone, no Frida, no jailbreak. Pure API + offline decryption.
 
-`Python 3.8+` · `MIT License` · **Research & educational use only**
+`Python 3.11+` · `GPL-3.0` · **Research & educational use only**
 
 </div>
 
@@ -39,6 +39,7 @@ No rooted phone, no Frida, no jailbreak. Pure API + offline decryption.
 - [Background](#background)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
+- [Tests](#tests)
 - [Authentication](#authentication)
 - [Usage](#usage)
 - [Output](#output)
@@ -96,12 +97,19 @@ is whole-file AES-CBC encrypted with
 
 ## Requirements
 
-- Python 3.8+
-- [`pycryptodome`](https://pypi.org/project/pycryptodome/)
+- [uv](https://docs.astral.sh/uv/) — installs Python 3.11+ and the one dependency ([`pycryptodome`](https://pypi.org/project/pycryptodome/))
 - *(optional)* [Calibre](https://calibre-ebook.com/) — only for `--azw3` conversion
 
 ```bash
-pip install -r requirements.txt
+uv sync
+```
+
+## Tests
+
+Offline round-trip of decryption and token handling. No login, no download:
+
+```bash
+uv run python test_evrit_backup.py
 ```
 
 ## Authentication
@@ -116,7 +124,7 @@ runs.
 
 ```bash
 export EVRIT_PASSWORD='...'          # or omit to be prompted; never passed as a CLI argument
-python3 evrit_backup.py --email you@example.com --device <YourDeviceSerialNum> --out evrit-backup
+uv run evrit_backup.py --email you@example.com --device <YourDeviceSerialNum> --out evrit-backup
 ```
 
 Reuse **your phone's** `DeviceSerialNum` (the `DeviceSerialNum` claim in your JWT) so you don't
@@ -125,7 +133,7 @@ register a new device — e-vrit enforces a per-account device limit.
 **No serial handy?** Generate and pin a throwaway one:
 
 ```bash
-python3 evrit_backup.py --email you@example.com --random-device --out evrit-backup
+uv run evrit_backup.py --email you@example.com --random-device --out evrit-backup
 ```
 
 `--random-device` creates a random UUID serial, **pins it to the auth cache, and reuses it forever**
@@ -136,21 +144,21 @@ cache file to rotate it.
 **List existing devices** to reuse an already-registered serial (and check your device count):
 
 ```bash
-python3 evrit_backup.py --token 'Bearer eyJ...' --list-devices
+uv run evrit_backup.py --token 'Bearer eyJ...' --list-devices
 #   331E866D-...  |  My iPhone  |  iPhone16,2  |  created 2026-05-30  |  enabled=True
-python3 evrit_backup.py --email you@example.com --device 331E866D-... --out evrit-backup
+uv run evrit_backup.py --email you@example.com --device 331E866D-... --out evrit-backup
 ```
 
 ### 2. Bearer token
 
 ```bash
-python3 evrit_backup.py --token 'Bearer eyJ...' --device <serial>   # --device optional if present in the JWT
+uv run evrit_backup.py --token 'Bearer eyJ...' --device <serial>   # --device optional if present in the JWT
 ```
 
 ### 3. HAR capture
 
 ```bash
-python3 evrit_backup.py --har evrit.har --out evrit-backup
+uv run evrit_backup.py --har evrit.har --out evrit-backup
 ```
 
 Reads the token and serial from any captured request. Access tokens are short-lived (~1 h);
@@ -159,8 +167,10 @@ credential mode avoids re-exporting.
 ## Usage
 
 ```bash
-python3 evrit_backup.py --email you@example.com --device <serial> [options]
+uv run evrit_backup.py --email you@example.com --device <serial> [options]
 ```
+
+`uv run` uses the project environment created by `uv sync`.
 
 | Option            | Description                                                              |
 | ----------------- | ------------------------------------------------------------------------ |
@@ -206,19 +216,22 @@ The output is standard EPUB, so it works nearly everywhere. Notes for Hebrew (RT
 
 - **PDFs** (`IsPdfFile`) use a different password scheme and are not yet handled.
 - Access tokens live ~1 h; the cached refresh token renews them automatically.
-- e-vrit login sends the password in plaintext over TLS (as the official app does). The tool reads it
-  only from `EVRIT_PASSWORD` or a hidden prompt, never from `argv`, and caches only tokens (`600`).
+- Login sends the password as the app does (not hashed) over TLS, and the certificate is verified.
+  The tool reads it only from `EVRIT_PASSWORD` or a hidden prompt, never from `argv`, and caches
+  only tokens (mode `600`).
 
 ## Project structure
 
 ```
 evrit_backup.py        # the tool (single file, stdlib + pycryptodome)
-requirements.txt
+test_evrit_backup.py   # offline decrypt / token checks
+pyproject.toml         # uv project
+uv.lock
 legacy/                # original Frida loader.py + hook.js, kept for reference
-LICENSE
+LICENSE                # GPL-3.0
 ```
 
 ## License & credits
 
-Released under the [MIT License](LICENSE). A revival of
-[gkpln3/evrit-to-kindle](https://github.com/gkpln3/evrit-to-kindle); original license retained.
+Released under the [GNU GPL v3](LICENSE). A revival of
+[gkpln3/evrit-to-kindle](https://github.com/gkpln3/evrit-to-kindle).
