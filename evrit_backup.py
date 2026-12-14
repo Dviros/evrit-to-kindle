@@ -9,7 +9,7 @@ responsible for compliance with applicable law and the e-vrit Terms of Service. 
 affiliated with e-vrit / Yedioth Books. Don't pirate; if you value a book, buy it. See README.
 
 Pipeline (no rooted phone / Frida needed — pure API):
-  1. Read your auth token from a HAR capture (or --token) and the device serial from the JWT.
+  1. Authenticate with email (cached refresh token), a bearer token, or a HAR capture.
   2. Fetch the global 'roseta' key from the app's Firebase (anonymous, same call the app makes).
   3. List your purchased books (also saved as shelf.json).
   4. Per ebook: BookDownloadRequest -> ContentID+GUID, then GetBook -> base64 EPUB + per-book token.
@@ -20,7 +20,7 @@ Decryption (reverse-engineered from app v11.9.1, key version "1"):
   aes_key = SHA256(bookToken + deviceSerial + rosetaKey)[:32]  (32 hex chars as ASCII = AES-128)
   AES/CBC/PKCS7 with a fixed IV. Fonts use standard IDPF-2008 obfuscation (SHA1 of the OPF id).
 """
-import argparse, base64, getpass, hashlib, io, json, os, re, shutil, ssl, subprocess, sys, time, urllib.request, uuid, zipfile
+import argparse, base64, getpass, hashlib, io, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request, uuid, zipfile
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
@@ -29,17 +29,19 @@ API = "https://api.e-vrit.co.il/api/"
 FB_API_KEY = "AIzaSyC0eFGRwq2PoAlF758t8viVYMZBIkAqRZE"   # from APK resources (evrit-fff8f)
 FB_PROJECT = "evrit-fff8f"
 IV = bytes([114, 32, 64, 18, 26, 3, 233, 34, 217, 193, 27, 34, 0, 141, 21, 4])
-# ponytail: the API cert chain isn't in Python's default store on stock macOS; this is a
-# known public host and we send no secrets we didn't already have. Verify off keeps it one-file.
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
 
 
 def _http(url, data=None, headers=None):
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data else "GET")
+    req = urllib.request.Request(
+        url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
     try:
-        return urllib.request.urlopen(req, context=CTX, timeout=120).read()
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.read()
     except urllib.error.HTTPError as e:
-        return e.read()
+        try:
+            return e.read()
+        finally:
+            e.close()
 
 
 def api(path, body, token=None):
@@ -56,11 +58,19 @@ def api(path, body, token=None):
 
 
 def get_roseta():
-    tok = json.loads(_http(f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FB_API_KEY}",
-                           b'{"returnSecureToken":true}', {"Content-Type": "application/json"}))["idToken"]
-    fs = json.loads(_http(f"https://firestore.googleapis.com/v1/projects/{FB_PROJECT}/databases/(default)/documents/roseta",
-                          headers={"Authorization": "Bearer " + tok}))
-    return fs["documents"][0]["fields"]["key"]["stringValue"]
+    raw = _http(f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={FB_API_KEY}",
+                b'{"returnSecureToken":true}', {"Content-Type": "application/json"})
+    try:
+        tok = json.loads(raw)["idToken"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        sys.exit("Firebase sign-up failed: " + raw[:300].decode("utf-8", "replace"))
+    raw = _http(f"https://firestore.googleapis.com/v1/projects/{FB_PROJECT}/databases/(default)/documents/roseta",
+                headers={"Authorization": "Bearer " + tok})
+    try:
+        fs = json.loads(raw)
+        return fs["documents"][0]["fields"]["key"]["stringValue"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+        sys.exit("Roseta key missing from Firebase response: " + raw[:300].decode("utf-8", "replace"))
 
 
 def jwt_claims(bearer):
@@ -118,25 +128,30 @@ def refresh_login(refresh_token, access_token=None):
 
 def _load_cache(path):
     try:
-        return json.load(open(path))
-    except Exception:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
 def _save_cache(path, data):
-    with open(path, "w") as f:
+    """Write tokens as mode 600. Replace via a temp file so a crash can't leave a half-written cache."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f)
-    try:
-        os.chmod(path, 0o600)  # tokens are sensitive
-    except Exception:
-        pass
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def _device_from_har(har_path):
     if not har_path:
         return None
     try:
-        h = json.load(open(har_path, encoding="utf-8"))
+        with open(har_path, encoding="utf-8") as f:
+            h = json.load(f)
         for e in h["log"]["entries"]:
             for hd in e["request"]["headers"]:
                 if hd["name"].lower() == "authorization" and hd["value"].lower().startswith("bearer"):
@@ -184,7 +199,8 @@ def resolve_auth(args):
 
     # 3. HAR bearer token (short-lived; re-export when it expires)
     if args.har:
-        h = json.load(open(args.har, encoding="utf-8"))
+        with open(args.har, encoding="utf-8") as f:
+            h = json.load(f)
         for e in h["log"]["entries"]:
             for hd in e["request"]["headers"]:
                 if hd["name"].lower() == "authorization" and hd["value"].lower().startswith("bearer"):
@@ -245,42 +261,43 @@ def _inject_rtl(data):
 
 def decrypt_epub(epub_bytes, book_token, device_id, roseta, fix_rtl=False):
     key = hashlib.sha256((book_token + device_id + roseta).encode()).hexdigest()[:32].encode("ascii")
-    zin = zipfile.ZipFile(io.BytesIO(epub_bytes))
-    uid = _opf_unique_id(zin)
-    obfuscated = set()
-    if "META-INF/encryption.xml" in zin.namelist():
-        enc = zin.read("META-INF/encryption.xml").decode("utf-8", "replace")
-        obfuscated = set(re.findall(r'URI="([^"]+)"', enc))
+    with zipfile.ZipFile(io.BytesIO(epub_bytes)) as zin:
+        uid = _opf_unique_id(zin)
+        obfuscated = set()
+        if "META-INF/encryption.xml" in zin.namelist():
+            enc = zin.read("META-INF/encryption.xml").decode("utf-8", "replace")
+            obfuscated = set(re.findall(r'URI="([^"]+)"', enc))
 
-    names = zin.namelist()
-    ordered = (["mimetype"] if "mimetype" in names else []) + [n for n in names if n != "mimetype"]
-    out = io.BytesIO()
-    zout = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED)
-    stats = {"chapters": 0, "fonts": 0, "kept": 0}
-    for name in ordered:
-        if name == "META-INF/encryption.xml":
-            continue  # nothing stays encrypted -> drop the manifest
-        if name.endswith("/"):
-            continue
-        data = zin.read(name)
-        low = name.lower()
-        if low.endswith((".xhtml", ".html", ".htm")) and _is_aes_encrypted(data):
-            try:
-                pt = unpad(AES.new(key, AES.MODE_CBC, IV).decrypt(data), 16)
-                if pt.lstrip()[:1] == b"<" or b"<html" in pt[:300].lower():
-                    data = pt; stats["chapters"] += 1
-                else:
-                    stats["kept"] += 1
-            except Exception:
-                stats["kept"] += 1
-        elif name in obfuscated and uid:
-            data = _idpf_deobfuscate(data, uid); stats["fonts"] += 1
-        if fix_rtl and low.endswith((".xhtml", ".html", ".htm")) and data.lstrip()[:1] in (b"<", b"\xef"):
-            data = _inject_rtl(data)
-        zi = zipfile.ZipInfo(name)
-        zout.writestr(zi, data, zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED)
-    zout.close()
-    return out.getvalue(), stats
+        names = zin.namelist()
+        ordered = (["mimetype"] if "mimetype" in names else []) + [n for n in names if n != "mimetype"]
+        out = io.BytesIO()
+        stats = {"chapters": 0, "fonts": 0, "kept": 0}
+        with zipfile.ZipFile(out, "w") as zout:
+            for name in ordered:
+                if name == "META-INF/encryption.xml":
+                    continue  # nothing stays encrypted -> drop the manifest
+                if name.endswith("/"):
+                    continue
+                data = zin.read(name)
+                low = name.lower()
+                if low.endswith((".xhtml", ".html", ".htm")) and _is_aes_encrypted(data):
+                    try:
+                        pt = unpad(AES.new(key, AES.MODE_CBC, IV).decrypt(data), 16)
+                        if pt.lstrip()[:1] == b"<" or b"<html" in pt[:300].lower():
+                            data = pt
+                            stats["chapters"] += 1
+                        else:
+                            stats["kept"] += 1
+                    except Exception:
+                        stats["kept"] += 1
+                elif name in obfuscated and uid:
+                    data = _idpf_deobfuscate(data, uid)
+                    stats["fonts"] += 1
+                if fix_rtl and low.endswith((".xhtml", ".html", ".htm")) and data.lstrip()[:1] in (b"<", b"\xef"):
+                    data = _inject_rtl(data)
+                zi = zipfile.ZipInfo(name)
+                zout.writestr(zi, data, zipfile.ZIP_STORED if name == "mimetype" else zipfile.ZIP_DEFLATED)
+        return out.getvalue(), stats
 
 
 # ---------- book acquisition ----------
@@ -337,21 +354,26 @@ def download_audiobook(pid, name, token, device, roseta, outdir):
         except Exception:
             pass
         num = ch.get("Chapter", n + 1)
-        open(os.path.join(bookdir, f"{num:03d} - {_sanitize(ch.get('Name') or 'chapter')}.mp3"), "wb").write(pt)
+        mp3 = os.path.join(bookdir, f"{num:03d} - {_sanitize(ch.get('Name') or 'chapter')}.mp3")
+        with open(mp3, "wb") as f:
+            f.write(pt)
         n += 1
     return bookdir, {"chapters": n}
 
 
 def to_azw3(epub_path):
-    conv = shutil.which("ebook-convert") or "/Applications/calibre.app/Contents/MacOS/ebook-convert"
-    if not (conv and os.path.exists(conv) if conv.startswith("/") else shutil.which("ebook-convert")):
+    conv = shutil.which("ebook-convert")
+    mac = "/Applications/calibre.app/Contents/MacOS/ebook-convert"
+    if not conv and os.path.exists(mac):
+        conv = mac
+    if not conv:
         return None
     azw3 = os.path.splitext(epub_path)[0] + ".azw3"
     try:
         subprocess.run([conv, epub_path, azw3], check=True, capture_output=True)
-        return azw3
-    except Exception:
+    except (OSError, subprocess.CalledProcessError):
         return None
+    return azw3
 
 
 def main():
@@ -400,7 +422,8 @@ def main():
     books = (shelf.get("ResponseData") or {}).get("ActiveBooks") or []
     if not books:
         sys.exit("No books returned (token expired? re-export the HAR). Response: " + str(shelf)[:200])
-    json.dump(shelf, open(os.path.join(args.out, "shelf.json"), "w"), ensure_ascii=False, indent=1)
+    with open(os.path.join(args.out, "shelf.json"), "w", encoding="utf-8") as f:
+        json.dump(shelf, f, ensure_ascii=False, indent=1)
     print(f"shelf: {len(books)} books -> {args.out}/shelf.json")
 
     only = {int(x) for x in args.only.split(",")} if args.only else None
@@ -439,8 +462,11 @@ def main():
             print(f"[{i}/{len(ebooks)}] {pid} {name}  FAILED: {stats}")
             manifest.append({"pid": pid, "name": name, "status": "fail", "error": stats}); continue
         path = os.path.join(args.out, f"{pid} - {_sanitize(name)}.epub")
-        open(path, "wb").write(clean)
+        with open(path, "wb") as f:
+            f.write(clean)
         line = f"[{i}/{len(ebooks)}] {pid} {name}  ok ({stats['chapters']} ch, {stats['fonts']} fonts)"
+        if stats["kept"]:
+            line += f", {stats['kept']} chapter(s) left encrypted"
         rec = {"pid": pid, "name": name, "status": "ok", "epub": os.path.basename(path), **stats}
         if args.azw3:
             az = to_azw3(path)
@@ -463,7 +489,8 @@ def main():
             manifest.append({"pid": pid, "name": name, "status": "ok", "kind": "audio",
                              "folder": os.path.basename(folder), **stats})
 
-    json.dump(manifest, open(os.path.join(args.out, "manifest.json"), "w"), ensure_ascii=False, indent=1)
+    with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
     ok = sum(1 for m in manifest if m["status"] == "ok" and m.get("kind") != "audio")
     print(f"\nDone: {ok}/{len(ebooks)} ebooks -> {args.out}/")
     if skipped:
